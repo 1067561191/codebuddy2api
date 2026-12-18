@@ -8,7 +8,7 @@
 - 三种推理协议统一兼容工具 Schema 与上游渠道响应。
 - 内置 **WebUI**：扫码添加账号，管理模型、凭证、日志与设置，无需桌面端。
 - 多账号自动选路，兼容国内／国际站，自动刷新凭证。
-- 按账号配置自动任务：国内个人账号默认签到后派 Buddy 旅行，可分别关闭；国际自动签到默认关闭。成长中心仅面向个人账号：已完成任务自动领取积分与能量，行为链按任务开关执行；企业账号不参与。
+- 按账号配置自动任务：个人账号默认自动签到，国内个人账号默认签到后派 Buddy 旅行，可分别关闭。成长中心仅面向个人账号：已完成任务自动领取积分与能量，行为链按任务开关执行；企业账号不参与。
 
 **在线预览：**[codebuddy2api.elaina-love.com](https://codebuddy2api.elaina-love.com/dashboard)，使用账号 `admin`、密码 `preview` 登录，推理密钥也是 `preview`。它让 WebUI 与各个 API 对接模拟上游和合成账号运行，不含任何真实凭证，每 6 小时重置一次；其中已停用凭证导入导出、修改设置和清空日志。在本地运行见[开发预览](docs/development.zh-CN.md)。
 
@@ -48,9 +48,9 @@ Compose 默认拉取 `latest`（`CODEBUDDY2API_IMAGE=ghcr.io/maiphucgiang/codebu
 | Anthropic Messages | `http://127.0.0.1:8787` |
 | MCP（web_search + web_fetch 工具） | `http://127.0.0.1:8787/v1/mcp` |
 | REST 联网搜索 / 抓取 | `POST http://127.0.0.1:8787/v1/search` / `POST http://127.0.0.1:8787/v1/fetch` |
-| 图像 / 视频生成 | `POST http://127.0.0.1:8787/v1/images/generations` / `POST /v1/images/edits` / `POST /v1/videos` |
+| 图像 / 视频 / 语音 | `POST http://127.0.0.1:8787/v1/images/generations` / `POST /v1/images/edits` / `POST /v1/images/merge-layers` / `POST /v1/videos` / `POST /v1/audio/speech` / `POST /v1/audio/transcriptions` |
 
-- 媒体生成按上游积分计费，只路由到已实测验证的账号产品；见[媒体生成](docs/clients.zh-CN.md#媒体生成)。
+- 媒体与语音请求按上游积分计费，覆盖全部四种已实测验证的账号产品（`cn-cli`、`cn-work`、`intl-cli`、`intl-work`）；见[媒体生成](docs/clients.zh-CN.md#媒体生成)。
 
 - **API Key**：使用「密钥管理」创建的密钥，或外部配置的管理密钥；WebUI 管理 Cookie 不能调用 `/v1/*`。
 - **模型**：使用 WebUI 中的对外 ID，或查询 `GET /v1/models`。

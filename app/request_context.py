@@ -12,7 +12,9 @@ import uuid
 # performs token estimation only and must not claim an upstream session.
 PATHS = {"/v1/chat/completions": "chat", "/v1/responses": "responses", "/v1/messages": "messages",
          "/v1/search": "search", "/v1/fetch": "fetch", "/v1/mcp": "mcp",
-         "/v1/images/generations": "images", "/v1/images/edits": "images", "/v1/videos": "videos",
+         "/v1/images/generations": "images", "/v1/images/edits": "images",
+         "/v1/images/merge-layers": "images", "/v1/videos": "videos",
+         "/v1/audio/speech": "audio_speech", "/v1/audio/transcriptions": "audio_transcriptions",
          "/v1/embeddings": "embeddings", "/v1/rerank": "rerank"}
 _SCOPE_KEY = "codebuddy.request_context"
 _current = ContextVar("request_context", default=None)
@@ -123,11 +125,13 @@ def build_attempt_headers(headers, profile, *, root, message_id, request_id, tra
 
 
 class RequestContext:
-    def __init__(self, protocol, mode="legacy", headers=(), *, capability_guard=True):
+    def __init__(self, protocol, mode="legacy", headers=(), *, capability_guard=True,
+                 chat_use_catalog_default_effort=False):
         self.request_id = uuid.uuid4().hex
         self.protocol = protocol
         self.mode = mode
         self.capability_guard = capability_guard
+        self.chat_use_catalog_default_effort = chat_use_catalog_default_effort
         self._session_headers = tuple(value.decode("latin-1") for key, value in headers
                                       if key.lower() == b"x-codebuddy-session-id") if self.scoped else ()
         self.session_key = "scoped:v1:temporary:" + self.request_id
@@ -205,9 +209,12 @@ def ensure_context(scope, config=None):
     """Share one identity through middleware regardless of audit availability or ordering."""
     if _SCOPE_KEY not in scope:
         values = config() if callable(config) else config
-        mode = values.get("request_context_mode", "legacy") if isinstance(values, dict) else "legacy"
-        guard = values.get("model_capability_guard", True) if isinstance(values, dict) else True
-        scope[_SCOPE_KEY] = RequestContext(PATHS[scope["path"]], mode, scope.get("headers", ()), capability_guard=guard)
+        settings = values if isinstance(values, dict) else {}
+        scope[_SCOPE_KEY] = RequestContext(
+            PATHS[scope["path"]], settings.get("request_context_mode", "legacy"), scope.get("headers", ()),
+            capability_guard=settings.get("model_capability_guard", True),
+            chat_use_catalog_default_effort=settings.get("chat_use_catalog_default_effort", False),
+        )
     return scope[_SCOPE_KEY]
 
 

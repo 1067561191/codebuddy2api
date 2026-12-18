@@ -59,10 +59,13 @@ class ContractTests(unittest.TestCase):
         self.assertIn("image", media_generation.model_kinds("hunyuan-image-v3.0-art"))
         self.assertEqual(media_generation.model_kinds("minimax-video-h3"), ("video",))
         self.assertEqual(media_generation.model_kinds("glm-5.1"), ())
-        self.assertEqual(media_generation.DEFAULT_IMAGE_MODEL, "hunyuan-image-v3.0")
-        self.assertEqual(media_generation.DEFAULT_IMAGE_EDIT_MODEL, "hunyuan-image-v2.0-general-edit")
+        self.assertEqual(media_generation.DEFAULT_IMAGE_MODEL, "hy-image-3.5")
+        self.assertEqual(media_generation.DEFAULT_IMAGE_EDIT_MODEL, "hy-image-3.5")
         self.assertEqual(media_generation.DEFAULT_VIDEO_MODEL, "minimax-video-h3")
-        self.assertEqual(media_generation.MEDIA_PROFILES, frozenset({"cn-cli"}))
+        self.assertEqual(media_generation.model_kinds("hy-image-3.5-preview"), ("image", "edit"))
+        self.assertEqual(media_generation.catalog_kinds({"tags": ["text-to-image"]}), ("image",))
+        self.assertEqual(media_generation.MEDIA_PROFILES,
+                         frozenset({"cn-cli", "cn-work", "intl-cli", "intl-work"}))
 
     def test_catalog_kinds_exact_tags(self):
         self.assertEqual(media_generation.catalog_kinds({"id": "x", "tags": ["text-to-image"]}), ("image",))
@@ -446,6 +449,41 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(created["model"], "upstream")
         self.assertEqual(created["public_model"], "alias")
 
+    def test_v3_database_adds_backend_with_legacy_default_and_backfill(self):
+        self.store.close()
+        db = sqlite3.connect(self.store.path)
+        db.executescript("""
+            DROP TABLE tasks;
+            CREATE TABLE tasks(
+                task_id TEXT PRIMARY KEY, account_key TEXT NOT NULL, profile TEXT NOT NULL,
+                model TEXT, created REAL NOT NULL, updated REAL NOT NULL, status TEXT NOT NULL,
+                media_id TEXT, error TEXT, credit REAL, public_model TEXT, api_key TEXT);
+            INSERT INTO tasks(task_id,account_key,profile,model,created,updated,status)
+                VALUES('task_v3','acct','cn-cli','upstream',1,1,'queued');
+            PRAGMA user_version=3;
+        """)
+        db.commit()
+        db.close()
+        reopened = MediaStore(self.store.root)
+        self.addCleanup(reopened.close)
+        columns = {row[1] for row in reopened._db.execute("PRAGMA table_info(tasks)").fetchall()}
+        self.assertIn("backend", columns)
+        self.assertEqual(reopened._db.execute("PRAGMA user_version").fetchone()[0],
+                         media_store.SCHEMA_VERSION)
+        self.assertEqual(reopened.get_task("task_v3")["backend"], "legacy")
+        reopened._db.execute(
+            "INSERT INTO tasks(task_id,account_key,profile,model,created,updated,status) "
+            "VALUES('task_default','acct','cn-cli','m',1,1,'queued')")
+        reopened._db.execute(
+            "INSERT INTO tasks(task_id,account_key,profile,model,created,updated,status,backend) "
+            "VALUES('task_null','acct','cn-cli','m',1,1,'queued',NULL)")
+        reopened._db.execute(
+            "INSERT INTO tasks(task_id,account_key,profile,model,created,updated,status,backend) "
+            "VALUES('task_empty','acct','cn-cli','m',1,1,'queued','')")
+        reopened._db.commit()
+        for task_id in ("task_default", "task_null", "task_empty"):
+            self.assertEqual(reopened.get_task(task_id)["backend"], "legacy", task_id)
+
     def test_video_task_api_key_roundtrip_and_filter(self):
         self.store.create_task("owned", "acct", "cn-cli", "m", api_key="k_owned")
         self.store.create_task("other", "acct", "cn-cli", "m", api_key="k_other")
@@ -464,7 +502,8 @@ class StoreTests(unittest.TestCase):
         columns = {row[1] for row in reopened._db.execute("PRAGMA table_info(tasks)").fetchall()}
         self.assertIn("api_key", columns)
         self.assertIsNone(reopened.create_task("legacy", "acct", "cn-cli", "m")["api_key"])
-        self.assertEqual(reopened._db.execute("PRAGMA user_version").fetchone()[0], 3)
+        self.assertEqual(reopened._db.execute("PRAGMA user_version").fetchone()[0],
+                         media_store.SCHEMA_VERSION)
 
 
 class MediaRoutingTests(fixtures.RegionRoutingTests):
@@ -472,7 +511,7 @@ class MediaRoutingTests(fixtures.RegionRoutingTests):
 
     def setUp(self):
         super().setUp()
-        self.allowed_profiles = {"cn-cli"}
+        self.allowed_profiles = set(fixtures.PROFILES)
         self.media_root = _Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.store = MediaStore(self.media_root)
         self.addCleanup(self.store.close)
@@ -487,6 +526,7 @@ class MediaRoutingTests(fixtures.RegionRoutingTests):
         self.cos_handlers = []              # (suffix, status, content?) rules, first match wins.
         self.downloads = 0
         self.video_task_status = "completed"
+        self.capabilities_response = (404, {"code": 404, "msg": "capabilities unavailable"})
         self.enterContext(patch.dict(converter.CONFIG, {
             "media_store": self.store, "media_public_base_url": "",
             "media_max_total_mb": 1024, "media_ttl_hours": 72}))
@@ -509,6 +549,9 @@ class MediaRoutingTests(fixtures.RegionRoutingTests):
 
     def handle_upstream(self, request):
         path = request.url.path
+        if path == "/miora/v1/capabilities":
+            status, payload = self.capabilities_response
+            return httpx.Response(status, json=payload)
         if request.url.host == "cos.example":
             self.downloads += 1
             for suffix, status, *payload in self.cos_handlers:
@@ -806,15 +849,17 @@ class MediaRoutingTests(fixtures.RegionRoutingTests):
     # -- selection and failover ------------------------------------------------------------
 
     def test_media_account_requires_profile_credit_and_dynamic_catalog(self):
-        # Only intl accounts exist: no whitelisted media profile.
+        # International accounts share the media endpoints on their own fixed host.
         self.configure_media(profiles=("intl-cli", "intl-work"))
+        result = self.client.post("/v1/images/generations", json={"prompt": "x"})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertIn(self.media_requests[-1].headers["x-user-id"], {"intl-cli", "intl-work"})
+        # Every profile requires a positive balance.
+        self.configure_media(profiles=fixtures.PROFILES,
+                             balances={profile: 0 for profile in fixtures.PROFILES})
         result = self.client.post("/v1/images/generations", json={"prompt": "x"})
         self.assertEqual(result.status_code, 503)
         self.assertEqual(result.json()["error"]["code"], "no_media_account")
-        # Whitelisted profile but zero balance.
-        self.configure_media(balances={"cn-cli": 0})
-        result = self.client.post("/v1/images/generations", json={"prompt": "x"})
-        self.assertEqual(result.status_code, 503)
         # Static media models defer to upstream even when a synced root table omits them.
         self.configure_media(balances={"cn-cli": 100})
         self.account_catalogs({"cn-cli": [fixtures.model("shared-model")]},
@@ -823,6 +868,9 @@ class MediaRoutingTests(fixtures.RegionRoutingTests):
         result = self.client.post("/v1/images/generations", json={"prompt": "x"})
         self.assertEqual(result.status_code, 200, result.text)
         # Dynamic media models still require their exact account-catalog entry.
+        # Dynamic media models still require their exact account-catalog entry.
+        self.capabilities_response = (200, {"code": 0, "msg": "ok",
+                                            "data": {"capabilities": []}})
         missing = self.client.post("/v1/videos", json={
             "prompt": "x", "model": "custom-video-model", "seconds": 4})
         self.assertEqual(missing.status_code, 400)
@@ -833,6 +881,7 @@ class MediaRoutingTests(fixtures.RegionRoutingTests):
                                                   "tags": ["text-to-video"]}]})
         self.assertEqual(self.client.post("/v1/videos", json={"prompt": "x", "model": "custom-video-model",
                                                               "seconds": 4}).status_code, 200)
+        self.capabilities_response = (404, {"code": 404, "msg": "capabilities unavailable"})
         # Unsynced accounts also accept static media models.
         self.account_catalogs({"cn-cli": [fixtures.model("shared-model")]})
         self.assertEqual(self.client.post("/v1/images/generations", json={"prompt": "x"}).status_code, 200)
@@ -1262,10 +1311,14 @@ class MediaRoutingTests(fixtures.RegionRoutingTests):
         models = converter.media_model_details()
         by_id = {entry["id"]: entry for entry in models}
         self.assertEqual(by_id["hunyuan-image-v3.0"]["media_kinds"], ["image"])
-        self.assertEqual(by_id["hunyuan-image-v3.0"]["media_defaults"], ["image"])
+        self.assertEqual(by_id["hunyuan-image-v3.0"]["media_defaults"], [])
         self.assertEqual(by_id["hunyuan-image-v3.0"]["media_sources"], ["static"])
-        self.assertEqual(by_id["hunyuan-image-v2.0-general-edit"]["media_defaults"], ["edit"])
+        self.assertEqual(by_id["hunyuan-image-v2.0-general-edit"]["media_defaults"], [])
         self.assertEqual(by_id["minimax-video-h3"]["media_defaults"], ["video"])
+        self.assertEqual(by_id["hy-image-3.5"]["media_defaults"], ["image", "edit"])
+        self.assertEqual(by_id["hy-image-3.5-preview"]["media_kinds"], ["image", "edit"])
+        self.assertEqual(by_id["hy-image-3.5-f"]["media_kinds"], ["image", "edit"])
+        self.assertEqual(by_id["hy-image-3.5-official"]["media_kinds"], ["image", "edit"])
         self.assertNotIn("glm-5.1", by_id)
         public = {entry["id"]: entry for entry in converter.model_policy.public_details(converter)}
         self.assertEqual(public["hy-image-3.5"]["media_kinds"], ["image", "edit"])

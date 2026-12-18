@@ -36,6 +36,12 @@ curl http://127.0.0.1:8787/v1/models \
 
 OpenAI 响应使用 `error.type` 和 `error.code`；Anthropic 使用 `authentication_error`、`permission_error` 或 `rate_limit_error`。没有任何密钥且 `OPEN_NOAUTH=false` 时返回 `api_key_required`；显式开启匿名模式后，缺失或占位 token 都会放行，同时开放 billing。
 
+## 客户端版本
+
+身份头使用仓库根目录跟踪的 `client_versions.json`。其中包含四个独立画像：`cn-cli` 与 `intl-cli` 使用 `cli_version`，`cn-work` 与 `intl-work` 使用 `client_version` 和 `cli_version`。版本号必须是纯数字点分字符串（如 `2.191.1`），预发布或非数字段会被拒绝。数据目录中的本地覆盖文件（`auth/client_versions.local.json`，Docker 中为 `/data/auth/client_versions.local.json`）可以只包含部分客户端或字段，在跨进程锁（`.client-version-override.lock`）下原子写入，并在版本更新与重启后保留；读取和写入时会检测磁盘变化，修复或删除坏文件后无需重启即可恢复；手动保存与同步都不会修改仓库内的跟踪文件。
+
+WebUI「系统设置 → 客户端版本」标签页与 `GET /admin/client-versions` 会把每个画像与 `https://raw.githubusercontent.com/maiphucgiang/codebuddy2api/main/client_versions.json` 比较，来源在启动后、每 6 小时及手动检查时获取。配置了 `update_mirror`（包括选中的自定义镜像）时，检查优先请求镜像前缀，失败再回退直连。版本字段按数字比较：远端字段更新时设置 `update_available`（用于徽标和提醒），远端较旧或发生变化时标记为 `different`。点击「同步」会重新获取最新 main 配置，只把该画像写入本地覆盖，把匹配账号标记为目录待刷新并重新排队，请求头、User-Agent 与目录缓存键立即生效，无需重启。每个画像也可以在同一标签页或通过 `POST /admin/client-versions/update`（`{"client": "cn-cli", "values": {"cli_version": "2.192.0"}}`）手动保存：须填写该画像的全部字段并沿用纯数字点分版本校验，只把该画像写入本地覆盖，匹配账号刷新目录，保存值立即生效，不请求 GitHub，也不清空上次远端快照；坏覆盖文件会以 422 错误拒绝手动保存，修复或删除后恢复。独立运行 `converter.py login` 时会先加载数据目录中的本地覆盖，使 OAuth 的 CLI User-Agent 跟随已同步版本。接口：`GET /admin/client-versions`、`POST /admin/client-versions/check`、`POST /admin/client-versions/sync`（`{"client": "cn-cli"}`）、`POST /admin/client-versions/update`（`{"client": "cn-cli", "values": {"cli_version": "2.192.0"}}`）。
+
 ## Codex CLI
 
 将以下内容合并进 `~/.codex/config.toml`，不要覆盖已有配置。可直接复制的版本见 [`examples/codex-codebuddy.example.toml`](../examples/codex-codebuddy.example.toml)：
@@ -139,16 +145,26 @@ curl http://127.0.0.1:8787/v1/fetch -H "Authorization: Bearer YOUR_API_KEY" \
 
 ## 媒体生成
 
-图像与视频端点，上游为 `/v2/images/*` 与 `/v2/videos/*`；每次请求按上游积分计费。
+图片请求按模型选路：能力模型使用 Miora 能力任务接口（`/miora/v1/*`），旧模型沿用 `/v2/images/*`；视频对旧模型使用 `/v2/videos/*`，对能力清单声明的模型使用 Miora 能力任务接口。每次请求按上游积分计费。
 
-- `POST /v1/images/generations`：`{"prompt", "model?", "size?", "n?"（≤4）, "quality?", "response_format?"}` → `{"created", "data": [{url | b64_json, revised_prompt?}], "usage"?}`。prompt 原样下发，支持多行（≤32000 字符）；gemini 族忽略 `n` 与 `quality`，与官方 CLI 一致。
-- `POST /v1/images/edits`：OpenAI 风格 JSON：`{"prompt", "images": [{"image_url": "https://… | data:…"}], "model?", "size?", "input_fidelity?"}`；不支持 multipart。图片引用（含视频 `image_url`）最长 20 MiB 文本，可直接传 `data:` URI。
-- `POST /v1/videos`：`{"prompt?", "image_url?", "seconds?"（整数或数字字符串）, "resolution?"（"768P"|"2K"）, "aspect_ratio?", "enable_audio?", "model?"}` → `{"id", "object": "video", "status": "queued", …}`；用 `GET /v1/videos/{id}` 轮询，`GET /v1/videos/{id}/content` 获取完成的视频。
+- 能力发现成功时按账号/产品缓存 60 秒；能力视频发现的失败结果负缓存 20 秒，图片能力瞬时失败短退避 15 秒；401/403 与账号限制类失败不进入缓存，命中退避时也不重复记录账号健康状态。能力视频模型通过上游 `GET /miora/v1/capabilities` 并发动态发现，即使 `/v3/config` 目录没有列出，也会出现在 `/v1/models` 和 WebUI「模型路由」；模型列表与旧静态模型路径使用更短的有界等待，能力接口不可用时不会长时间阻塞。`minimax-video-h3` 等旧静态模型在能力清单未声明时继续走 `/v2/videos/*`；旧静态模型的能力查询失败不影响旧路径。
+- `POST /v1/images/generations`：`{"prompt", "model?", "size?", "resolution?", "aspect_ratio?", "background?", "n?"（≤4）, "quality?", "output_format?", "footnote?", "response_format?"}` → `{"created", "data": [{url | b64_json, revised_prompt?}], "usage"?}`。prompt 原样下发，支持多行（≤32000 字符）；旧 gemini 族忽略 `n` 与 `quality`，与官方 CLI 一致。旧模型沿用 `/v2/images/*` 的请求格式与 `1024x1024` 默认尺寸。能力模型按能力元数据规范化 `size`（去除首尾空白并支持 `x`/`X`/`×`/`*` 分隔）、`resolution`（大小写不敏感及等价档位匹配，如 `2k` 归一为 `2K`）与 `aspect_ratio`（支持 `16/9`、`16：9`、`16x9`、`16×9`、`16*9` 等常见分隔并约分后匹配能力值），不支持的值返回 400；省略全部尺寸字段时使用模型默认值（国内 `hy-image-3.5` 默认 `2K` 2048x2048）。`size` 不能与 `resolution` 或 `aspect_ratio` 同时指定（返回 400）；`quality` 原样透传；`background` 仅接受 `transparent`；`output_format` 支持 `png`、`jpeg`、`jpg`、`webp`；`footnote` 支持不超过 32 字符的字符串或布尔值（布尔值归一为 `"true"`/`"false"`），并要求模型能力声明 `supportsWatermark`（否则返回 400 `模型 X 不支持水印控制参数 footnote`）。能力任务按模型声明的 `maxN` 限制 `n`（未声明时为 1），`n>1` 随任务 `params` 传给上游；`input_fidelity` 及其他未知字段返回 400。
+- `POST /v1/images/edits`：OpenAI 风格 JSON：`{"prompt", "images": [{"image_url": "https://… | data:…"}], "model?", "size?", "resolution?", "aspect_ratio?", "background?", "input_fidelity?"}`；不支持 multipart。旧模型保留最多 4 张参考图和 `input_fidelity`。能力模型的参考图 URL 下载先解析域名且解析失败直接拒绝，拒绝非公网、多播与保留地址，每次重定向逐跳固定到已解析 IP，所有跳共享同一个下载超时。能力模型逐张上传参考图（`PNG`/`JPEG`/`WebP`，受模型大小上限约束，默认 20 MiB），提交时以 `[{"file_key": "…"}]` 对象数组传递 `references`，并执行模型参考图数量范围（例如 `hy-image-3.5` 5 张、`hy-image-3.5-preview` 10 张、`hy-image-3.5-f` 20 张）。图片引用（含视频 `image_url`）最长 20 MiB 文本，可直接传 `data:` URI。
+- `POST /v1/images/merge-layers`：`{"width", "height", "background?", "layers": [{"image", "bbox", "z_index?", "rotation?", "flip_h?", "flip_v?", "opacity?"}], "response_format?"}` → `{"created", "data": [...], "usage"?}`。`width`、`height` 为 1–8192 的整数，`background` 不超过 64 字符，`layers` 为 1–32 项且每项包含 4 个整数的 `bbox`；未知字段或类型错误返回 400。每层的图片 URL 或 `data:` URI 经固定 IP 的 SSRF 安全参考图下载/解码后上传到 `/miora/v1/uploads`；网关带 `Idempotency-Key` 提交一个 `image.merge_layers` 任务（免费，仅当 `usage.credit` 有限且非负时返回），并按能力图片任务方式轮询。`response_format=url` 像图片一样保存并返回链接，`b64_json` 不落盘；未配置 `media_public_base_url` 时返回 `b64_json`。
+- 图片能力模型通过 `GET /miora/v1/capabilities` 发现，并有静态回退元数据：`hy-image-3.5`、`hy-image-3.5-preview`、`hy-image-3.5-f`、`hy-image-3.5-official`、`minimax-image-h3`、`minimax-image-h3-highspeed`、`kling-image-v4`、`seedream-image-v5.5`、`seedream-5.0-pro`、`nano-banana-3`、`nano-banana-2.1`、`midjourney-v7`、`midjourney-v8.1`、`midjourney-v8.2`。静态旧图片模型继续直接使用 `/v2/images/*`；`hy-image-3.5` 与动态目录模型先尝试能力发现，能力获取失败或能力目录未列出时回退 `/v2/images/*`，回退时显式传 `resolution`、`aspect_ratio` 或 `background` 返回 400。仅能通过能力目录提供的新模型（`hy-image-3.5-preview`、`hy-image-3.5-f`、`hy-image-3.5-official` 以及其他非旧静态能力模型）在上述情况返回明确的上游/服务错误。
+- `POST /v1/videos`：`{"prompt?", "image_url?", "first_frame?", "last_frame?", "reference_images?", "reference_videos?", "reference_audios?", "audio?", "enable_audio?", "seconds?"（整数或数字字符串）, "resolution?", "aspect_ratio?", "model?"}` → `{"id", "object": "video", "status": "queued", …}`；用 `GET /v1/videos/{id}` 轮询，`GET /v1/videos/{id}/content` 获取完成的视频。
+- 能力模型下，`image_url` 映射为首帧。`first_frame`/`last_frame` 走首尾帧模式，`reference_images`/`reference_videos`/`reference_audios` 走参考模式，两者不能混用，`last_frame` 必须同时提供首帧。参考素材接受 `http(s)` 地址或 base64 `data:` URI，图片支持 `png`/`jpg`/`jpeg`/`webp`，视频支持 `mp4`/`mov`，音频支持 `mp3`/`wav`；远程下载会单次解析、DNS 失败关闭拒绝、拒绝非公网地址并按每一跳重定向固定已验证 IP，且受模型能力限制。`prompt`、`seconds`、`resolution`、`aspect_ratio`、`audio`（或 `enable_audio`）、数量、格式与字节上限都按模型声明的能力校验；省略的字段交给上游默认值。参考素材先经 `/miora/v1/uploads` 上传（未复用时会按签名 PUT），再带 `Idempotency-Key` 向 `/miora/v1/tasks` 提交一个任务。可能已被接受的任务提交（超时、5xx 或响应解析失败）绝不重放；只有提交前的确定性失败和明确的 401/403/429 拒绝沿用换号重试规则。
+- 能力图片任务提交携带 `Idempotency-Key`，按 `next_poll_after_ms` 轮询（间隔限定在 0.5–10 秒），总超时 600 秒（超时或中止时尽力取消任务）；429/5xx 瞬时轮询失败有界重试后再取消；`failed`、`cancelled` 与过期资源直接报错且不重新生成；资源下载上限 32 MiB；仅当 `billing.actual_credit` 为有限非负数时返回 `usage.credit`。
 - 图片默认保存到本地。未配置资源访问地址（`media_public_base_url`，WebUI「媒体生成」页）时返回 `b64_json`，不生成公开链接；显式 `response_format=b64_json` 则不保存图片。视频始终落盘。配置地址后可返回 `url` 和视频链接；资源经 `/v1/media/{images|videos}/{id}` 公开读取，带不可变缓存头。
+- 默认模型按族固定：文生图与图生图均为 `hy-image-3.5`，视频为 `minimax-video-h3`。能力模型统一进入 `/v1/models` 和 WebUI「模型路由」，共用别名、启停与绑定规则；媒体模型打到聊天端点会被拒绝并指引到本节。
 - 普通密钥只能轮询和获取自己创建的视频任务，其他密钥的任务 ID 与不存在一样返回 404。公开 `/v1/media/...` 地址依赖不可猜测的资源 ID，停用或删除创建密钥不会撤销资源，直到媒体 TTL 到期。
-- 默认模型按族固定：文生图 `hunyuan-image-v3.0`、图生图 `hunyuan-image-v2.0-general-edit`、视频 `minimax-video-h3`。媒体模型统一进入 `/v1/models` 和 WebUI「模型路由」，共用别名、启停与绑定规则；媒体模型打到聊天端点会被拒绝并指引到本节。
-- 按请求选号，仅限已实测可用的媒体产品（当前为 `cn-cli`），且余额为正。静态媒体模型即使不在账号目录中也由上游裁决权限；动态模型要求目录带对应媒体标签。被明确拒绝（401/403/429）时可按 failover 配置在允许范围内换号重试一次，但上游限制码不会重放，账号限制码会禁用该账号（与聊天接口一致），5xx 与超时一律不重放以避免重复扣费。视频任务始终绑定提交账号查询。
-- 多张图片并发下载，部分失败时返回成功的条目；全部失败才返回 502 且不残留已落盘文件。视频下载仅在签名失效（403/404/410）、类型被拒或超容量时永久失败，重复查询返回同一错误；其余失败（网络、超时、408/429/5xx、本地存储错误）任务保持进行中，进行中响应带 `message` 重试提示，下次查询重试。
+- 按请求选号，覆盖全部已实测验证的账号产品（`cn-cli`、`cn-work`、`intl-cli`、`intl-work`），每个账号使用自身固定站点地址，且余额为正。静态媒体模型即使不在账号目录中也由上游裁决权限；动态模型要求目录带对应媒体标签；能力视频模型由账号能力清单声明即可，不要求出现在 `/v3/config` 目录中，并按模型能力校验请求的模式与输入。能力图片模型还要求能力目录声明支持所请求的工具（`text_to_image` 或 `edit_image`）。语音接口与图层合并沿用同样的账号健康、余额与路由策略，但不要求模型目录归属校验。被明确拒绝（401/403/429）时可按 failover 配置在允许范围内换号重试一次，但能力任务一旦可能已被接受（传输错误、超时、5xx 或响应无法解析）绝不重放；仅提交前建连失败和明确的 401/403/429 拒绝可以换号，并生成新的幂等键。上游限制码不会重放且会禁用对应账号（与聊天接口一致）。视频任务始终绑定提交账号查询；能力视频任务通过 `/miora/v1/tasks/batch-get` 查询，`succeeded` 映射为 `completed`，`failed`/`cancelled` 映射为 `failed`，有限且非负的 `billing.actual_credit` 作为 `usage.credit` 返回。
+- 旧接口多张图片并发下载，部分失败时返回成功的条目；全部失败才返回 502 且不残留已落盘文件。能力图片任务模型按模型 `maxN` 上限生成多张图片。视频下载仅在签名失效（403/404/410）、类型被拒或超容量时永久失败，重复查询返回同一错误；其余失败（网络、超时、408/429/5xx、本地存储错误）任务保持进行中，进行中响应带 `message` 重试提示，下次查询重试。能力视频成品还受 512 MiB 上限约束；能力视频任务超过 `media_video_timeout_s`（默认 1200 秒，范围 60–86400，环境变量 `CODEBUDDY2API_MEDIA_VIDEO_TIMEOUT_S`）仍进行中时，会在绑定账号上取消并标记失败（临时失败重试一次，取消结果写入任务错误与日志）。
+
+### 语音
+
+- `POST /v1/audio/speech`：OpenAI 风格 JSON `{"model?", "input", "voice?", "response_format?", "speed?", "stream_format?"}` → 原始音频字节。`input` 为不超过 4096 字符的非空字符串，不允许无效 C0 控制字符；支持的模型都映射到 `hunyuan-tts-2.5`；OpenAI 内置音色名映射为默认音色，其余安全且不超过 64 字符的非空音色原样透传；`speed` 仅接受 `1`，`stream_format` 仅接受 `audio`；`response_format` 支持 `mp3`（默认）、`pcm`、`wav`（把 24 kHz 单声道原始 PCM 本地封装为 RIFF/WAVE），`opus`、`aac`、`flac` 及未知字段返回 400。网关对 `pcm`/`wav` 请求上游 `pcm`，对 `mp3` 请求上游 `mp3`，要求 SSE 流同时包含音频分片、`speech.audio.done` 与 `[DONE]`，解析失败返回 502；上游响应读取上限为语音 32 MiB、JSON 1 MiB，超限返回 502 `audio_response_too_large`。只有收到音频前的 401/403/429、路由拒绝或建连失败会换号重试；已经开始返回音频后绝不重放。
+- `POST /v1/audio/transcriptions`：`multipart/form-data`，包含一个 `file`，可选 `model` 与 `response_format`（默认 `json`，或 `text`）→ `{"text"}` 或 `text/plain`。支持扩展名 `wav`、`mp3`、`m4a`、`flv`、`mp4`、`wma`、`3gp`、`amr`、`aac`、`opus`、`ogg`、`flac`（按文件名或 Content-Type 判断），上传上限 64 MiB（入站请求体上限为 multipart 表单额外预留 1 MiB，multipart 文件名截断到 200 字符并保留音频扩展名）；不支持的字段（`language`、`prompt`、`temperature`、`timestamp_granularities[]`、`stream` 等）以及 `verbose_json`、`srt`、`vtt` 等格式返回 400。不超过 24 MiB 的文件先尝试同步 `/agenttool/v1/asr`，鉴权、传输、5xx 与 `15053` 失败可换号重试，全部失败后回退异步 `wb-asr`；更大的文件直接走异步。异步流程通过已校验地址预签名并上传文件，只创建一个任务（可能已被接受后绝不重放），绑定提交账号每 4 秒轮询一次、最长 900 秒，仅在状态为 `pending`、`queued`、`processing`、`running`、`in_progress` 时继续轮询（遇到 HTTP 429 或业务码 `14003` 退避 6 秒），`failed`/`cancelled`/`canceled` 或任何空/未知状态（含 `error`、`expired`、`timeout`）立即返回 502，并在返回文本中逐行去掉行首的 `[m:ss.mmm,m:ss.mmm(,speaker)?]` 时间戳前缀。
 
 ## 值得了解的协议行为
 
@@ -156,11 +172,14 @@ curl http://127.0.0.1:8787/v1/fetch -H "Authorization: Bearer YOUR_API_KEY" \
 - Chat 兼容混入的 Anthropic `tool_use` / `tool_result` 历史，保留调用 ID、参数、结果图片与错误标记；普通 `thinking` 转为 `reasoning_content`，不混入正文，原生 Chat 字段保持不变。
 - 字段冲突、工具结果无法关联、不支持的混合内容块及 `redacted_thinking` 在选路前返回 HTTP 400。需拆分的用户消息只能包含 `role`、`content`，且 `tool_result` 必须在普通文本/图片之前；Anthropic 思考签名不转发。
 - Messages 的 `thinking` 块和 Responses 的可读 `reasoning` 项统一保留为 assistant `reasoning_content`，支持完整历史及工具续接；仅含加密状态的历史返回 HTTP 400。
+- Chat 默认不补充省略的 `reasoning_effort`。开启 `chat_use_catalog_default_effort` 后，可使用实际路由模型声明的默认档；显式值（包括 `none` 和 `null`）保持不变。
 - Messages 的 `thinking` / `output_config.effort` 与 Responses 的 `reasoning.effort` 会映射到上游思考控制；默认值和预算限制见[思考兼容](advanced.zh-CN.md#思考兼容)。
 - 指定名称的函数选择会以 `required` 且仅含该函数的形式发往上游。Responses 按 `(namespace, name)` 精确匹配；未知或仅在历史中出现的选择返回 HTTP 400。
 - Responses 分别保留当前与历史工具身份。Schema 清理仅移除 schema 位置的布尔 `encrypted` 标记，保留属性名、定义及字面数据。
 - 命名空间工具（含嵌套和长名称）使用不超过 64 字符的合法 Chat 别名；Responses 输出与历史保留原命名空间和名称，普通工具名称保持不变。
 - 错误按客户端协议各自的形态返回（OpenAI 的 `error` 对象与 Anthropic 的 `{"type":"error"}`），状态码保留。实时模式可能先送出有效增量，随后才遇到非法终端状态、断连或大小错误；合法截断/过滤仍保留协议原生区别。客户端不能仅凭 SSE 已开启就认定最终成功。
+- Chat 的 `prompt_tokens`、Responses 的 `input_tokens` 和审计输入总数都包含缓存读写。Responses 只在上游报告时才在 `input_tokens_details` 中返回 `cached_tokens` 或 `cache_write_tokens`。Messages 的 `input_tokens` 不含缓存读写，未报告的缓存计数为 `null`。
+- 托管工具请求按上游轮次合计输入、输出和缓存读写。对于同一条 Messages 流，每次用量更新只替换本帧报告的计数。
 - `POST /v1/messages/count_tokens` 返回按字符估算的启发式结果，用于预算参考，不是精确计数。
 
 完整的请求处理规则见[进阶参考](advanced.zh-CN.md#请求边界)。

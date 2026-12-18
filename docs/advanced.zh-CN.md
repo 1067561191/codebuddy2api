@@ -38,7 +38,7 @@ Compose 会加载 `.env` 中的每个键，注释掉一行即可解除锁定；�
 | `--responses-projection-mode balanced\|passthrough` | `balanced` | 仅改写有固定摘要的已识别 harness；passthrough 完全关闭 Responses 投影 |
 | `--responses-projection-max-bytes` | `40000` | assistant、完整工具参数 JSON 与工具结果的单项 UTF-8 字节上限；`0` 禁用，`256..33554432` 为有效范围 |
 | `--tool-call-max-retry` | `3` | 工具参数损坏时的额外生成上限（每次都消耗额度）；`0` 不重试 |
-| `--max-inbound-bytes` | `67108864` | 生成及 token 估算 POST 的解析前原始字节上限（含 chunked），超限 413；其他路由不缓冲请求体 |
+| `--max-inbound-bytes` | `67108864` | 推理及 token 估算 POST 的解析前原始字节上限（含 chunked），`/v1/audio/transcriptions` 额外预留 1 MiB 用于 multipart 表单开销，超限 413；其他路由不缓冲请求体 |
 | `--max-collect-bytes` | `8388608` | 聚合及实时校验所需保留输出的总字节上限（正文+思考+工具参数/元数据），超限返回 `response_too_large`；`0` 不限制 |
 | `--stream-mode compatible\|realtime` | `compatible` | `compatible` 保持聚合/片段重放行为；`realtime` 让三个协议增量发送，且不重生成工具参数 |
 | `--max-concurrent` | `64` | 仅限制三个生成端点；占满立即 503（含 Retry-After），不限制 token 估算；`0` 不限制 |
@@ -76,6 +76,14 @@ Responses 投影不再修改工具定义或 schema。启用脱敏时，默认剥
 ### 流式模式
 
 `stream_mode` 默认 `compatible`，可通过 `--stream-mode compatible|realtime`、`CODEBUDDY2API_STREAM_MODE` 或 WebUI 枚举配置；显式 CLI/环境来源会锁定该项。所有生成请求（含非流式）均在选路前冻结模式及 `max_collect_bytes`，并记录所选模式。热更新只影响后续请求，不改变在途请求及换号；非流式仍返回聚合 JSON，客户端不能按请求覆盖模式。
+
+聚合时，网关同时接受增量和完整的助手 `choice.message` 快照。快照必须保留已有的非空正文、思考、拒绝文本和原生工具字段，只有新增的 UTF-8 字节计入预算。如果索引、名称和参数都相容，且旧调用和快照行能唯一对应，快照可以补全尚未确认的 ID 前缀。每轮最多聚合 256 个调用。
+
+有明确 `index` 时，工具 ID、名称和参数可以同时分片。重复引用同一 ID 或收到完整快照后，网关即确认调用身份。只有既无索引又无 ID 的续片才可直接归入唯一的调用。网关按声明区分重复名称和同形分片；归属或名称仍有歧义、快照发生冲突时，直接返回 502，不重新生成，也不执行该轮工具。请求审计的 `attempts[].code` 用 `before_headers` 和 `read_interrupted` 区分响应头前的传输失败和读断，用 `invalid_sse` 标记帧格式错误，用 `invalid_tool_identity` 标记调用归属不明、身份冲突或缺失，用 `invalid_tool_arguments` 标记参数损坏或不完整。工具修复仍按 `tool_args_retry` / `tool_args_exhausted` 记录阶段和 token 数。
+
+非流式 Chat 请求路由到 `hy4flash-free` 时，网关会清除开头独占一行的已知工具闭标签，以及普通正文末尾孤立的 `</think>` 或 `</mm:think>`，并保留字面示例。开头配对的思考块可以补全缺失的 `reasoning_content`，答案可以从同一行开始。只有残片而没有有效输出时，网关返回 `502 empty_response`，审计日志仍保留上游报告的用量。
+
+上游以 `stop` 结束时，另起一行或紧接句末标点的完整 Hy4 工具块可以还原成标准调用。请求必须允许每个函数，参数也必须符合声明的类型和各层 `properties`、`required`、`items`、`additionalProperties` 约束。无法验证的工具块保留原文。网关一旦派发从正文恢复的 `WebSearch` 或 `WebFetch`，后续 Chat 轮失败时就返回该错误，不换账号或模型重跑工具循环。原生工具调用仍按原规则重试。
 
 - `compatible` 保持现有行为：Responses 流式先聚合；Chat/Messages 带工具时先聚合，无工具时沿用上游增量。聚合结果先校验，再按片段重放。两种模式下，非流式请求始终走已校验的聚合路径。
 - `realtime` 让三个协议都实时增量发送正文、拒绝、工具参数与思考，客户端能看到真实的思考时间轴；Responses 与 Anthropic 仍只产生一个逻辑思考项/块并使用稳定索引。`compatible` 保留旧行为：在正文开始前把思考合并成一个事件，会隐藏思考时间轴，并可能让客户端 TPS/首字指标虚高。适配器在参数阶段或结束标记处确认工具身份，缺失时暂缓工具输出；元数据分片按顺序追加，不按字符串前缀猜测，输出项开始后禁止更换身份。`max_collect_bytes` 约束所保留的 UTF-8 输出，`0` 不限制。
@@ -138,13 +146,16 @@ WebUI 系统设置可配置这两项；环境变量为 `CODEBUDDY2API_UPSTREAM_K
 scoped 模式可选传入 `X-Codebuddy-Session-ID`、`metadata.conversation_id` / `metadata.conversationId` 或顶层 `conversation_id` / `conversationId`。多处值须一致；冲突、非字符串、控制字符或超过 512 UTF-8 字节时返回 400。空值回退为协议适配后的指令与首条用户输入指纹，包含图片引用但不抓取 URL；缺少可靠输入时使用临时会话。无显式 ID 的相同输入仍无法区分；`user`、`metadata.user_id`、`prompt_cache_key` 不是会话 ID。原始标识不记录、不转发上游。
 
 设回 `legacy` 即恢复新请求的旧行为，在途请求保留入口模式。
-国内、国际 CodeBuddy 均使用 CLI 2.179.3；国内 WorkBuddy 5.9.3 与国际 WorkBuddy 5.9.4 的内嵌 CLI 均保持 2.165.0。CLI 均发送 `X-Agent-Runtime: other`，国际 WorkBuddy 发送 `local-agent`。国内 WorkBuddy 使用会话稳定的 UUIDv7 会话 ID、逐次请求／追踪头，并在 JSON 请求体达到 1024 字节时使用 gzip；CLI 与国际 WorkBuddy 保持原有 ID 关系，聊天 JSON 始终使用 gzip。国内 WorkBuddy 在响应开始前遇到 408/502/503/504 或建连失败时，以同账号和原 `X-Domain` 在 `wb.tencentbuddy.com` 重试一次；内容过滤、渠道和模型特定错误不触发域名回退；502/504 回退会记录可能重复计费警告。所有身份头均在本地生成，不读取硬件 ID。
+客户端版本来自 `client_versions.json`（默认：独立 CodeBuddy CLI 2.191.1；国内 WorkBuddy 5.13.1 内嵌 CLI 2.185.0；国际 WorkBuddy 5.12.5 内嵌 CLI 2.181.0；见[客户端版本](clients.zh-CN.md#客户端版本)）。版本号为纯数字点分字符串；数据目录中的 `client_versions.local.json` 会按磁盘变化重新加载并用于独立 `login` 命令，手动保存与同步后会把匹配账号标记为目录待刷新，检查配置时优先使用已选下载镜像并在失败时回退直连。CLI 均发送 `X-Agent-Runtime: other`，国际 WorkBuddy 发送 `local-agent`。国内 WorkBuddy 使用会话稳定的 UUIDv7 会话 ID、逐次请求／追踪头，并在 JSON 请求体达到 1024 字节时使用 gzip；CLI 与国际 WorkBuddy 保持原有 ID 关系，聊天 JSON 始终使用 gzip。国内 WorkBuddy 在响应开始前遇到 408/502/503/504 或建连失败时，以同账号和原 `X-Domain` 在 `wb.tencentbuddy.com` 重试一次；内容过滤、渠道和模型特定错误不触发域名回退；502/504 回退会记录可能重复计费警告。所有身份头均在本地生成，不读取硬件 ID。
 
 ## 自动化与奖励
 
-自动签到与 Buddy 旅行是按账号设置的开关（WebUI 凭证页）：国内个人账号默认开启，国际默认关闭，保存即生效，无需重启。成长中心仅面向个人账号，企业账号不参与旅行（也不再显示上游 403）。
+自动签到与 Buddy 旅行是按账号设置的开关（WebUI 凭证页）：签到对所有画像的个人账号默认开启，旅行只对国内个人账号默认开启，保存即生效，无需重启。成长中心仅面向个人账号，企业账号不参与旅行（也不再显示上游 403）。
 
-成长中心补领（`auto_growth`，国内个人账号默认开启）随每小时维护扫描执行，只做接取与领取：领取已完成任务的积分与能量，自身不启动任何行为链。任务级 `growth_auto` 开关（默认全部关闭）把指定任务纳入自动化，扫描随后驱动对应行为链——可能消耗积分的真实对话、应用体验或专家召唤。凭证页展示实时任务列表，支持单任务与已开开关任务的一键手动执行，任务开关可复制到已选账号（`POST /admin/credentials/growth-batch`）；面板由 `GET /admin/credentials/{id}/growth-tasks`、`.../growth-tasks/auto` 与 `.../auto-all` 支撑。手动执行是服务端后台任务（每个账号同时只有一个）：请求立即返回任务，关闭抽屉或页面不影响执行，运行中再次发起会返回当前任务；`GET /admin/growth-jobs` 列出各账号当前或最近一次任务及正在执行的任务，供页面横幅显示。指定专家任务使用已核实的任务专属专家 ID，沿用需主动开启的真实对话链。手动执行与扫描领取均入审计；企业与国际账号不显示该面板。
+国内个人账号默认开启 `auto_growth`，每小时扫描一次，接取开放的任务并领取已达标的奖励。扫描后只运行 `growth_auto` 明确勾选的任务，各项默认关闭。手动「全部执行」运行勾选项；没有勾选时，只运行未领、未锁定且有执行链的任务。每个账号同时只有一个手动任务批次，关闭抽屉不会中断执行。
+成长任务的模型请求沿用账号请求头中的客户端身份；活动上报使用独立模板。
+
+手动和定时任务使用同一套判定：只有有效的新领取回执才算本次获奖，只有同一目标下的计数增加才算进度增长。无法确认的结果保留为待确认。`logs.sqlite3` 中的 `growth.result` 按项记录来源和结果，不含账号标识。补领扫描记录接取和领取的回执、失败或一条空扫描。同轮定时任务不会重复扫描已经尝试的领取或失败的接取。遇到官方账号限制就停止后续请求，当前项的失败与余项的跳过分别记录。
 签到、旅行、成长和活跃打卡的结果或异常携带 11140 时，与推理共用持久两小时官方限制状态。当前扫描立即停止，包括剩余成长领取；限制到期或人工解除前，后续扫描跳过该账号；其他业务码保持原有日志和重试行为。
 
 `CODEBUDDY2API_AUTO_ACCEPT_BUDDY` 仅启动读取，默认 `false`；预授权已启用国内账号完成首次领猫任务、协议及旅行，自动旅行仍受账号开关控制。`first_buddy` 无需单独接取，包含 `not_accepted` 在内的待完成状态可直接发起一次本账号的真实国内 WorkBuddy 对话；优先可用零倍率模型，否则取最低已知倍率，最多请求 32 个输出 token，可能消耗少量积分。不执行其他奖励任务、不付费开盒、不切猫、不领取国际试用积分。
@@ -180,7 +191,7 @@ scoped 模式可选传入 `X-Codebuddy-Session-ID`、`metadata.conversation_id` 
 | `POST /admin/credentials` | 从服务端受控目录导入 `.info` |
 | `DELETE /admin/credentials/{name}` | 按文件名删除凭证文件；仍被模型绑定引用时返回 409 |
 | `PATCH /admin/credentials/{id}` | 按账号设置单个布尔字段（`enabled`、`auto_checkin`、`auto_travel`、`auto_daily_chat` 或 `auto_growth`）或 `growth_auto` 任务码映射；保存自动任务开关不立即领取 |
-| `GET /admin/credentials/{id}/growth-tasks` · `POST .../growth-tasks/auto` · `.../auto-all` · `GET /admin/growth-jobs` · `POST /admin/credentials/growth-batch` | 实时成长任务列表；以后台任务执行单任务或全部已开任务；各账号当前与最近任务；为已选账号批量设置任务开关 |
+| `GET /admin/credentials/{id}/growth-tasks` · `POST .../growth-tasks/auto` · `.../auto-all` · `GET /admin/growth-jobs` · `POST /admin/credentials/growth-batch` | 实时成长任务列表；以后台任务执行单任务或手动批量任务；各账号当前与最近任务；为已选账号批量设置任务开关 |
 | `POST /admin/oauth/start` · `GET /admin/oauth/poll` | 发起与轮询登录；`site=cn`（默认）、`intl`（国际 WorkBuddy）或 `intl-codebuddy`（国际 CodeBuddy） |
 | `POST` / `GET` / `DELETE /admin/session` · `DELETE /admin/sessions` | 密码登录、会话查看/退出及全部撤销；记住我会话用同一 SID 滑动续期 |
 | `GET` / `PUT /admin/account` | 查看或修改管理用户名/密码；修改后更换会话 epoch 和 CSRF token |
@@ -270,7 +281,9 @@ WebUI 可以直接上传文件；以下限制针对 `POST /admin/credentials` �
 
 `/v1/models` 保留原字段，增加 `capabilities`、`limits`、`metadata_by_profile`，管理接口及路由预览同步提供。能力状态为 `supported`、`unsupported`、`mixed`、`unknown`；限制含 `state`（`known`、`mixed`、`unknown`）和 `value`，仅已知且一致时返回数值。按产品保留不同账号的声明版本，但不公开账号身份。白名单覆盖说明、能力、窗口、思考选项、关联模型及参数建议；凭据、内部配置和带认证信息的 URL 不公开。上游声明不等于原生能力或实测保证，参数建议不自动覆盖请求。
 
-`model_capability_guard` 默认 `true`，可在 WebUI、`--model-capability-guard false` 或 `CODEBUDDY2API_MODEL_CAPABILITY_GUARD=false` 关闭。仅在现有绑定和当前免费优先范围内筛选，明确不兼容返回 400、不发上游；未知能力兼容放行，每条请求固定入口开关。检查图片、工具及历史、已声明思考选项，以及 `max_tokens` 输出上限（含 Responses 映射的 `max_output_tokens`）；不估算输入 token，不对 `max_completion_tokens` 改名或套用该上限，不转换 Anthropic 思考预算。关闭不绕过鉴权、目录授权、容量或大小限制。
+`model_capability_guard` 默认 `true`，可在 WebUI、`--model-capability-guard false` 或 `CODEBUDDY2API_MODEL_CAPABILITY_GUARD=false` 关闭。仅在现有绑定和当前免费优先范围内筛选，明确不兼容返回 400、不发上游；未知能力兼容放行，每条请求固定入口开关。检查图片、工具及历史、已声明思考选项，以及模型声明的 `maxOutputTokens`。Responses 使用 `max_output_tokens`，Anthropic 使用 `max_tokens`。网关不估算输入 token，也不转换 Anthropic 思考预算。关闭不绕过鉴权、目录授权、容量或大小限制。
+
+`/v1/chat/completions` 接受 `max_completion_tokens` 或 `max_tokens`，发往国内和国际上游时都只用 `max_tokens`。非空值必须是 1 到 2^53−1 之间的 JSON 整数；两项都有值时必须相等。即使关闭能力检查，无效值或冲突值仍返回 `400 invalid_request_error`。省略字段或传 `null` 都视为未提供；两项都未提供时，网关不发送输出上限。
 
 两种国际产品在选路后归并含图的连续 `user` 段，保留内容顺序和图片数据；国内请求、纯文本段及 system/assistant/tool 边界不变。消息级属性冲突或内容无法无损表达时返回 `400 / image_user_run_not_mergeable`，最终字节限制仍生效。图片兼容不随能力开关关闭，不增加重试，也不让文本模型获得原生视觉。
 
@@ -297,7 +310,9 @@ python3 scripts/probe_max_tokens.py --key "$CODEBUDDY2API_KEY" --dry-run
 
 ## 思考兼容
 
-Messages 的 `enabled` / `adaptive` 启用 Chat 推理，`output_config.effort` 和 Responses 的 `reasoning.effort` 映射为 `reasoning_effort`。显式顶层 `reasoning_effort` 优先，但 Messages 的 `disabled` 始终使用 `none`；模型能力检查仍生效。未提供控制参数时保留上游默认行为。
+`/v1/chat/completions` 默认不补思考档位。可在 WebUI 设置中开启 `chat_use_catalog_default_effort`，或设置 `CODEBUDDY2API_CHAT_USE_CATALOG_DEFAULT_EFFORT=true`（默认 `false`）。仅当请求省略 `reasoning_effort` 时，网关才会在每次选路后使用所选账号和模型的 `reasoning.defaultEffort`。声明缺失或冲突时仍省略该字段。每个请求沿用入站时的开关值。
+
+Messages 的 `enabled` / `adaptive` 启用 Chat 推理，`output_config.effort` 和 Responses 的 `reasoning.effort` 映射为 `reasoning_effort`。显式顶层 `reasoning_effort` 优先，但 Messages 的 `disabled` 始终使用 `none`；模型能力检查仍生效。这两个协议未提供控制参数时保留上游默认行为。
 
 未指定强度时，Messages 从实际选中账号的 `reasoning.defaultEffort` 或旧 `reasoning.effort` 选择声明支持的默认值；否则优先 `high`，再选可用选项，声明未知时回落为 `high`。换号后重新解析新账号的默认值。
 
@@ -362,4 +377,4 @@ Messages 的 `enabled` / `adaptive` 启用 Chat 推理，`output_config.effort` 
 
 ## 降级与回滚
 
-功能开关不藏隐状态：关闭守卫或模式即对新请求停止生效，回退源码即恢复旧行为。例外是持久化设置与自动化状态：`control.sqlite3` 保存 WebUI 设置、模型规则与奖励预留，旧代码会拒绝未知字段。含 `api_keys` 的控制库 schema v3、审计库 schema v5 和媒体库 schema v3 均不能被 1.4.x 读取；降级必须停机并从升级前备份恢复。更早的纯设置变更可移除新增启动参数，并使用上面的窄范围离线 `settings.<name>` 删除流程，递增 revision 并执行完整性检查。不要恢复升级前数据库，也不要混用 WAL/SHM 代数，否则可能回滚较新的领取、会话、撤销和账号状态。回滚无法撤销已完成的上游签到、领取或旅行派出。
+功能开关不藏隐状态：关闭守卫或模式即对新请求停止生效，回退源码即恢复旧行为。例外是持久化设置与自动化状态：`control.sqlite3` 保存 WebUI 设置、模型规则与奖励预留，旧代码会拒绝未知字段。含 `api_keys` 的控制库 schema v3、审计库 schema v5 和媒体库 schema v4 均不能被 1.4.x 读取；降级必须停机并从升级前备份恢复。更早的纯设置变更可移除新增启动参数，并使用上面的窄范围离线 `settings.<name>` 删除流程，递增 revision 并执行完整性检查。不要恢复升级前数据库，也不要混用 WAL/SHM 代数，否则可能回滚较新的领取、会话、撤销和账号状态。回滚无法撤销已完成的上游签到、领取或旅行派出。

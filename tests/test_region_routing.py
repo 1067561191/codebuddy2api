@@ -154,18 +154,17 @@ class RegionRoutingTests(unittest.TestCase):
     def handle_upstream(self, request):
         self.requests.append(request)
         uid = request.headers.get("x-user-id")
-        self.assertIn(uid, self.allowed_profiles, "unexpected selected UID")
         profile = self.account_profiles[uid]
         self.assertEqual(request.url.scheme, "https")
         self.assertEqual(request.url.host, HOSTS[profile])
         self.assertEqual(request.headers["x-domain"], self.credentials[uid]["auth"]["domain"])
         self.assertEqual(request.headers["authorization"], "Bearer synthetic-access-" + uid)
         expected_private = "true" if request.headers.get("X-Enterprise-Id") else "false"
-        if profile in ("cn-cli", "cn-work"):
+        if profile == "cn-cli":
             self.assertEqual(request.headers["X-Private-Data"], expected_private, profile)
+        elif profile == "cn-work":
+            self.assertEqual(request.headers["X-Private-Data"], "true", profile)
         expected_identity = client_profiles.identity_headers(profile)
-        if profile == "cn-work":
-            expected_identity["X-Private-Data"] = expected_private
         for name, value in expected_identity.items():
             self.assertEqual(request.headers[name], value, (profile, name))
         self.assertEqual(request.headers["x-ide-type"],
@@ -185,6 +184,11 @@ class RegionRoutingTests(unittest.TestCase):
             self.assertEqual(request.headers["x-refresh-token"], "synthetic-refresh-" + uid)
             return httpx.Response(200, json={"code": 0, "data": {
                 "accessToken": "synthetic-access-" + uid, "expiresIn": 86400}})
+        if request.url.path == "/miora/v1/capabilities":
+            self.assertEqual(request.method, "GET")
+            return httpx.Response(200, json={"code": 0, "msg": "ok",
+                                             "data": {"capabilities": []}})
+        self.assertIn(uid, self.allowed_profiles, "unexpected selected UID")
         self.assertEqual(request.url.path, "/v2/chat/completions")
         self.assertEqual(request.method, "POST")
         if self.response_status != 200:
@@ -581,7 +585,8 @@ class RegionRoutingTests(unittest.TestCase):
             self.assertEqual(response.status_code, 200, response.text)
             self.assertIsInstance(response.json()["input_tokens"], int)
             self.assertGreaterEqual(response.json()["input_tokens"], 0)
-        self.assertFalse(self.requests)
+        self.assertFalse([item for item in self.requests
+                          if item.url.path != "/miora/v1/capabilities"])
 
     def test_models_does_not_publish_missing_or_unfunded_product_catalog(self):
         for profiles, balances, eligible in (
@@ -598,7 +603,8 @@ class RegionRoutingTests(unittest.TestCase):
                 self.assertEqual(chat_model_ids(response) - {"auto"}, expected)
                 if not eligible:
                     self.assertEqual(response.json()["data"], [])
-        self.assertFalse(self.requests)
+        self.assertFalse([item for item in self.requests
+                          if item.url.path != "/miora/v1/capabilities"])
 
     def test_domestic_same_profile_accounts_cannot_borrow_catalog_or_balance(self):
         second = "cn-cli-second"

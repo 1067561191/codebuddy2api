@@ -8,7 +8,7 @@ Use your **WorkBuddy / CodeBuddy (Tencent)** subscription as local **OpenAI- and
 - Compatible tool-schema and channel handling across all three inference protocols.
 - Built-in **WebUI** for browser login, models, credentials, logs and settings — no desktop client required.
 - Automatic multi-account routing across domestic and international sites, with credential refresh.
-- Per-account automation: domestic personal accounts check in and dispatch Buddy travel by default, with independent switches; international check-in is opt-in. The growth center is personal-only: finished tasks are claimed automatically, with per-task switches for behavior chains; enterprise accounts are excluded.
+- Per-account automation: personal accounts check in by default and domestic personal accounts also dispatch Buddy travel, with independent switches. The growth center is personal-only: finished tasks are claimed automatically, with per-task switches for behavior chains; enterprise accounts are excluded.
 
 **Live preview:** [codebuddy2api.elaina-love.com](https://codebuddy2api.elaina-love.com/dashboard). Sign in as `admin` with password `preview`; the inference key is also `preview`. It runs the WebUI and APIs against a simulated upstream with synthetic accounts, holds no real credentials and resets every 6 hours; credential import and export, settings changes and log clearing are disabled there. See [Development preview](docs/development.md) to run it locally.
 
@@ -48,9 +48,9 @@ The template binds to localhost only. Configure HTTPS and restrict network acces
 | Anthropic Messages | `http://127.0.0.1:8787` |
 | MCP (web_search + web_fetch) | `http://127.0.0.1:8787/v1/mcp` |
 | REST web search / fetch | `POST http://127.0.0.1:8787/v1/search` / `POST http://127.0.0.1:8787/v1/fetch` |
-| Image & video generation | `POST http://127.0.0.1:8787/v1/images/generations` / `POST /v1/images/edits` / `POST /v1/videos` |
+| Image, video & audio | `POST http://127.0.0.1:8787/v1/images/generations` / `POST /v1/images/edits` / `POST /v1/images/merge-layers` / `POST /v1/videos` / `POST /v1/audio/speech` / `POST /v1/audio/transcriptions` |
 
-- Media generation is billed per upstream credit and only routes to verified account products; see [Media generation](docs/clients.md#media-generation).
+- Media and audio requests are billed per upstream credit and route to all four verified account products (`cn-cli`, `cn-work`, `intl-cli`, `intl-work`); see [Media generation](docs/clients.md#media-generation).
 
 - **API key:** use a key created in **Keys**, or the externally configured admin key. The WebUI management Cookie cannot call `/v1/*`.
 - **Model:** a public ID from the WebUI or `GET /v1/models`.

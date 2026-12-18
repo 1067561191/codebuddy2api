@@ -8,8 +8,8 @@ from __future__ import annotations
 import re
 from urllib.parse import urlsplit
 
-# Profiles verified against the paid media endpoints; extend only after live checks.
-MEDIA_PROFILES = frozenset({"cn-cli"})
+# All verified product profiles share the media endpoints; only their fixed endpoint differs.
+MEDIA_PROFILES = frozenset({"cn-cli", "cn-work", "intl-cli", "intl-work"})
 
 # Static families, listed model by model; account catalogs extend the validation set.
 IMAGE_TEXT_MODELS = (
@@ -18,11 +18,17 @@ IMAGE_TEXT_MODELS = (
 IMAGE_EDIT_MODELS = (
     "hunyuan-image-v2.0-general-edit", "hunyuan-image-alpha-edit", "hunyuan-image-v3.0-art",
     "hy-image-3.5", "gemini-3.0-pro-image", "gemini-3.1-flash-image", "gemini-2.5-flash-image")
+# Miora image capability models from the verified CN and international payloads.
+CAPABILITY_IMAGE_MODELS = (
+    "hy-image-3.5", "hy-image-3.5-preview", "hy-image-3.5-f", "hy-image-3.5-official",
+    "minimax-image-h3", "minimax-image-h3-highspeed", "kling-image-v4",
+    "seedream-image-v5.5", "seedream-5.0-pro", "nano-banana-3", "nano-banana-2.1",
+    "midjourney-v7", "midjourney-v8.1", "midjourney-v8.2")
 VIDEO_MODELS = ("minimax-video-h3", "hunyuan-video-art", "kling-video-v3")
 
 # Fixed defaults: never derived from catalog order, which is unstable across accounts.
-DEFAULT_IMAGE_MODEL = "hunyuan-image-v3.0"
-DEFAULT_IMAGE_EDIT_MODEL = "hunyuan-image-v2.0-general-edit"
+DEFAULT_IMAGE_MODEL = "hy-image-3.5"
+DEFAULT_IMAGE_EDIT_MODEL = "hy-image-3.5"
 DEFAULT_VIDEO_MODEL = "minimax-video-h3"
 
 MAX_IMAGE_ITEMS = 4          # Public n bound; the upstream contract allows 1..4.
@@ -42,16 +48,41 @@ CATALOG_TAG_KINDS = {"text-to-image": ("image",), "image-to-image": ("edit",),
 
 _KIND_SOURCES = (
     ("image", IMAGE_TEXT_MODELS), ("edit", IMAGE_EDIT_MODELS), ("video", VIDEO_MODELS))
-_STATIC_MEDIA_MODELS = frozenset(model for _, models in _KIND_SOURCES for model in models)
+_STATIC_MEDIA_MODELS = frozenset(model for _, models in _KIND_SOURCES for model in models) \
+    | frozenset(CAPABILITY_IMAGE_MODELS)
+
+
+def is_capability_model(model) -> bool:
+    """Whether the model can be served by the Miora capability task API."""
+    return isinstance(model, str) and model in CAPABILITY_IMAGE_MODELS
+
+
+def is_legacy_image_model(model) -> bool:
+    """Whether the model keeps a legacy /v2/images fallback."""
+    return isinstance(model, str) and (model in IMAGE_TEXT_MODELS or model in IMAGE_EDIT_MODELS)
+
+
+def is_capability_only_model(model) -> bool:
+    """Whether the model requires Miora capability discovery and has no legacy fallback."""
+    return is_capability_model(model) and not is_legacy_image_model(model)
+
+
+def uses_miora_image_path(model) -> bool:
+    """Whether an image model starts with Miora capability discovery."""
+    return is_capability_model(model) or not is_legacy_image_model(model)
 
 
 class MediaUpstreamError(Exception):
     """An upstream reply envelope reported a non-zero business code."""
 
-    def __init__(self, code, message: str):
+    def __init__(self, code, message: str, *, error_code=None, retryable=None,
+                 retry_after_seconds=None):
         super().__init__(f"上游媒体接口返回错误 {code}: {message}")
         self.upstream_code = code
         self.message = message
+        self.error_code = error_code
+        self.retryable = retryable
+        self.retry_after_seconds = retry_after_seconds
 
 
 def model_kinds(model) -> tuple:
@@ -62,6 +93,10 @@ def model_kinds(model) -> tuple:
     for kind, models in _KIND_SOURCES:
         if model in models:
             kinds.append(kind)
+    if model in CAPABILITY_IMAGE_MODELS:
+        for kind in ("image", "edit"):
+            if kind not in kinds:
+                kinds.append(kind)
     return tuple(kinds)
 
 
@@ -193,7 +228,16 @@ def check_envelope(payload) -> None:
         message = payload.get("msg") or payload.get("message") or ""
         if not isinstance(message, str):
             message = str(message)
-        raise MediaUpstreamError(payload.get("code"), message.strip()[:500] or "上游媒体接口错误")
+        retry_after = payload.get("retry_after_seconds")
+        if isinstance(retry_after, bool) or not isinstance(retry_after, (int, float)):
+            retry_after = None
+        retryable = payload.get("retryable")
+        if not isinstance(retryable, bool):
+            retryable = None
+        error_code = payload.get("error_code")
+        raise MediaUpstreamError(
+            payload.get("code"), message.strip()[:500] or "上游媒体接口错误",
+            error_code=error_code, retryable=retryable, retry_after_seconds=retry_after)
 
 
 def _data_field(payload: dict):

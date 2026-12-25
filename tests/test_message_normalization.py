@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import httpx
 from fastapi import HTTPException
 import converter as gateway
-from app.message_normalization import merge_intl_user_images
+from app.message_normalization import clean_empty_content, merge_intl_user_images
 from app.request_context import RequestContext
 import test_api_flow as fixtures
 from test_model_capabilities import IMAGE, image_payload, model
@@ -39,11 +39,75 @@ class NormalizationTests(unittest.TestCase):
                 self.assertEqual(len(result["messages"]), 1)
                 self.assertEqual(body, original)
                 blocks = result["messages"][0]["content"]
-                self.assertEqual(sum(part.get("text") == "\n\n" for part in blocks), 2)
+                texts = [part["text"] for part in blocks if part.get("type") == "text"]
+                self.assertFalse(any(not text.strip() for text in texts))
+                expected_texts = [part["text"] for item in original["messages"]
+                                  for part in ([{"type": "text", "text": item["content"]}]
+                                               if isinstance(item["content"], str) else item["content"])
+                                  if part.get("type") == "text"]
+                self.assertEqual("\n\n".join(texts), "\n\n".join(expected_texts))
+                expected_blocks = []
+                pending_text = []
+                for item in original["messages"]:
+                    parts_list = ([{"type": "text", "text": item["content"]}]
+                                  if isinstance(item["content"], str) else item["content"])
+                    for part in parts_list:
+                        if part.get("type") == "text" and part.get("text", "").strip():
+                            pending_text.append(part["text"])
+                        elif part.get("type") == "text":
+                            continue
+                        else:
+                            if pending_text:
+                                expected_blocks.append({"type": "text", "text": "\n\n".join(pending_text)})
+                                pending_text = []
+                            expected_blocks.append(deepcopy(part))
+                if pending_text:
+                    expected_blocks.append({"type": "text", "text": "\n\n".join(pending_text)})
+                self.assertEqual(blocks, expected_blocks)
                 next(part for part in blocks if part["type"] == "image_url")["image_url"]["detail"] = "high"
                 self.assertEqual(body, original)
         body = {"messages": [user([deepcopy(IMAGE)]), user([deepcopy(IMAGE)])]}
         self.assertEqual(len(images(merge_intl_user_images(body, "intl-work")[0])), 2)
+
+    def test_merged_runs_omit_blank_text_and_join_adjacent_text(self):
+        body = {"messages": [
+            user("alpha"),
+            user([{"type": "text", "text": "beta"}, deepcopy(IMAGE)]),
+            user(""),
+            user([{"type": "text", "text": "   "}, deepcopy(IMAGE)]),
+            user([{"type": "text", "text": "omega"}]),
+        ]}
+        original = deepcopy(body)
+        for profile in ("intl-cli", "intl-work"):
+            result, runs, removed = merge_intl_user_images(body, profile)
+            self.assertEqual((runs, removed), (1, 4))
+            merged = result["messages"]
+            self.assertEqual(len(merged), 1)
+            blocks = merged[0]["content"]
+            self.assertEqual(images(result), images(original))
+            texts = [part["text"] for part in blocks if part.get("type") == "text"]
+            self.assertTrue(all(text.strip() for text in texts))
+            self.assertEqual(texts, ["alpha\n\nbeta", "omega"])
+            self.assertEqual(body, original)
+        self.assertEqual(blocks, [{"type": "text", "text": "alpha\n\nbeta"},
+                                  deepcopy(IMAGE), deepcopy(IMAGE),
+                                  {"type": "text", "text": "omega"}])
+        cached = {"type": "text", "text": "cached", "cache_control": {"type": "ephemeral"}}
+        with_meta = {"messages": [
+            user([{"type": "text", "text": "first"}, deepcopy(cached)]),
+            user([{"type": "text", "text": "last"}, deepcopy(IMAGE)]),
+        ]}
+        merged_meta, runs, _ = merge_intl_user_images(with_meta, "intl-work")
+        self.assertEqual(runs, 1)
+        self.assertEqual(merged_meta["messages"][0]["content"], [
+            {"type": "text", "text": "first"}, cached,
+            {"type": "text", "text": "last"}, deepcopy(IMAGE),
+        ])
+        self.assertIsNot(merged_meta["messages"][0]["content"][1], cached)
+        only_images = {"messages": [user([deepcopy(IMAGE)]), user([deepcopy(IMAGE)])]}
+        merged_only, runs, _ = merge_intl_user_images(only_images, "intl-work")
+        self.assertEqual(runs, 1)
+        self.assertEqual(merged_only["messages"][0]["content"], [IMAGE, IMAGE])
 
     def test_domestic_and_text_only_runs_are_unchanged(self):
         body = {"messages": [user([deepcopy(IMAGE)]), user("question")]}
@@ -77,6 +141,49 @@ class NormalizationTests(unittest.TestCase):
         self.assertEqual(key, context.session_key)
 
 
+    def test_clean_empty_content_removes_only_rejected_shapes(self):
+        tool_calls = [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]
+        messages = [
+            {"role": "system", "content": ""},
+            {"role": "system", "content": "keep rules"},
+            {"role": "assistant", "content": "", "reasoning_content": "thought"},
+            {"role": "assistant", "content": None},
+            {"role": "system", "content": []},
+            {"role": "assistant", "content": [], "reasoning_content": "x"},
+            {"role": "assistant", "content": "", "function_call": {"name": "legacy_f", "arguments": "{}"}},
+            {"role": "function", "name": "legacy_f", "content": "ok"},
+            {"role": "assistant", "content": None, "tool_calls": tool_calls},
+            {"role": "tool", "tool_call_id": "c1", "content": ""},
+            {"role": "user", "content": [
+                {"type": "text", "text": ""},
+                deepcopy(IMAGE),
+                {"type": "text", "text": " "},
+            ]},
+            {"role": "user", "content": [{"type": "text", "text": ""}]},
+            {"role": "assistant", "content": [{"type": "text", "text": ""}], "tool_calls": tool_calls},
+            {"role": "user", "content": ""},
+            {"role": "assistant", "content": [{"type": "text", "text": ""}]},
+        ]
+        original = deepcopy(messages)
+        out = clean_empty_content(messages)
+        self.assertEqual(messages, original)
+        expected = [
+            {"role": "system", "content": "keep rules"},
+            {"role": "assistant", "content": "", "function_call": {"name": "legacy_f", "arguments": "{}"}},
+            {"role": "function", "name": "legacy_f", "content": "ok"},
+            {"role": "assistant", "content": None, "tool_calls": tool_calls},
+            {"role": "tool", "tool_call_id": "c1", "content": ""},
+            {"role": "user", "content": [deepcopy(IMAGE), {"type": "text", "text": " "}]},
+            {"role": "user", "content": ""},
+            {"role": "assistant", "content": None, "tool_calls": tool_calls},
+            {"role": "user", "content": ""},
+        ]
+        self.assertEqual(out, expected)
+        self.assertIs(clean_empty_content(out), out)
+        degenerate = [{"role": "assistant", "content": ""}]
+        self.assertEqual(clean_empty_content(degenerate), [])
+
+
 class EndpointTests(fixtures.GatewayFixture, unittest.TestCase):
     def test_three_protocols_both_modes_only_international_bodies_are_merged(self):
         for profile in fixtures.fixtures.PROFILES:
@@ -104,6 +211,144 @@ class EndpointTests(fixtures.GatewayFixture, unittest.TestCase):
             self.fx.post_ok("chat/completions", body, {"intl-work"})
         self.assertEqual(sum(m["role"] == "user" for m in fixtures.request_json(self.fx.requests[-1])["messages"]), 1)
 
+    def test_workbuddy_existing_or_prepend_system_is_not_duplicated(self):
+        for mode in ("empty", "prepend"):
+            for caller_system in (None, "client rules"):
+                with self.subTest(mode=mode, caller_system=caller_system):
+                    self.fx.configure(profiles=("intl-work",))
+                    self.fx.account_catalogs({"intl-work": [model()]})
+                    self.fx.requests.clear()
+                    with patch.dict(gateway.CONFIG, prompt_mode=mode):
+                        body = image_payload(self.fx, "chat/completions")
+                        if caller_system is not None:
+                            body["messages"].insert(0, {"role": "system", "content": caller_system})
+                        self.fx.post_ok("chat/completions", body, {"intl-work"})
+                    sent = fixtures.request_json(self.fx.requests[-1])
+                    systems = [m for m in sent["messages"] if m["role"] == "system"]
+                    self.assertEqual(sent["messages"][0]["role"], "system")
+                    if mode == "empty":
+                        expected = "You are a helpful assistant." if caller_system is None else "client rules"
+                        self.assertEqual(systems, [{"role": "system", "content": expected}])
+                    else:
+                        self.assertNotIn("You are a helpful assistant.",
+                                         [m.get("content") for m in systems])
+                        self.assertIn("You are WorkBuddy", systems[0]["content"])
+                        self.assertEqual(len(systems), 2 if caller_system is not None else 1)
+                        if caller_system is not None:
+                            self.assertEqual(systems[-1]["content"], "client rules")
+
+
+    def test_workbuddy_missing_system_adds_minimal_system_across_protocols(self):
+        for profile in ("cn-work", "intl-work"):
+            self.fx.configure(profiles=(profile,))
+            self.fx.account_catalogs({profile: [model()]})
+            for protocol in fixtures.fixtures.GENERATIONS:
+                for stream in (False, True):
+                    with self.subTest(profile=profile, protocol=protocol, stream=stream):
+                        self.fx.requests.clear()
+                        with patch.dict(gateway.CONFIG, prompt_mode="empty"):
+                            self.fx.post_ok(protocol, image_payload(self.fx, protocol, stream=stream), {profile})
+                        sent = fixtures.request_json(self.fx.requests[-1])
+                        self.assertEqual(sent["messages"][0],
+                                         {"role": "system", "content": "You are a helpful assistant."})
+                        systems = [m for m in sent["messages"] if m["role"] == "system"]
+                        self.assertEqual(len(systems), 1)
+
+
+    def test_workbuddy_minimal_system_rechecks_size_budget_and_releases_lease(self):
+        for profile in ("cn-work", "intl-work"):
+            self.fx.configure(profiles=(profile,))
+            self.fx.account_catalogs({profile: [model()]})
+            with self.subTest(profile=profile):
+                self.fx.requests.clear()
+                body = {"model": "shared-model", "messages": [{"role": "user", "content": "hi"}]}
+                prepared = gateway._prepare_chat_body(deepcopy(body))
+                limit = gateway._guard_request_size(prepared) + 4
+                self.assertLess(gateway._guard_request_size(prepared), limit)
+                routed = gateway.ensure_channel_system_body(prepared, profile)
+                self.assertGreater(gateway._guard_request_size(routed), limit)
+                with patch.dict(gateway.CONFIG, {"max_request_bytes": limit, "prompt_mode": "empty"}):
+                    response = self.fx.client.post("/v1/chat/completions", json=body)
+                self.assertEqual(response.status_code, 413, response.text)
+                self.assertEqual(self.fx.requests, [])
+                self.assertEqual(self.fx.pool._capacity._counts, {})
+
+    def test_all_empty_history_returns_local_400_and_releases_lease(self):
+        self.fx.configure(profiles=("intl-work",))
+        self.fx.account_catalogs({"intl-work": [model(id="kimi-k3.2-flash")]})
+        self.fx.requests.clear()
+        body = {"model": "kimi-k3.2-flash",
+                "messages": [{"role": "system", "content": ""}, {"role": "assistant", "content": []}]}
+        with patch.dict(gateway.CONFIG, prompt_mode="empty"):
+            response = self.fx.client.post("/v1/chat/completions", json=body)
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(response.json()["error"]["code"], "empty_messages_after_cleanup")
+        self.assertEqual(self.fx.requests, [])
+        self.assertEqual(self.fx.pool._capacity._counts, {})
+
+    def test_three_protocols_strip_empty_assistant_and_empty_text_blocks(self):
+        for profile in ("cn-cli", "intl-work"):
+            catalog = [model(id="kimi-k3.2-flash"), model()]
+            self.fx.configure(profiles=(profile,), tables={profile: catalog})
+            self.fx.account_catalogs({profile: catalog})
+            for protocol in fixtures.fixtures.GENERATIONS:
+                for stream in (False, True):
+                    with self.subTest(profile=profile, protocol=protocol, stream=stream):
+                        self.fx.requests.clear()
+                        body = image_payload(self.fx, protocol, stream=stream)
+                        body["model"] = "kimi-k3.2-flash"
+                        if protocol == "chat/completions":
+                            key = "messages"
+                            ghost = {"role": "assistant", "content": "", "reasoning_content": "thought"}
+                            empty_text = {"type": "text", "text": ""}
+                        elif protocol == "messages":
+                            key = "messages"
+                            ghost = {"role": "assistant", "content": [{"type": "thinking", "thinking": "thought"}]}
+                            empty_text = {"type": "text", "text": ""}
+                        else:
+                            key = "input"
+                            ghost = {"type": "reasoning", "summary": [{"type": "summary_text", "text": "thought"}]}
+                            empty_text = {"type": "input_text", "text": ""}
+                        image_item = body[key][0]
+                        body[key] = [
+                            {"role": "system", "content": []}
+                            if protocol == "chat/completions" else {"role": "user", "content": "before"},
+                            ghost,
+                            image_item,
+                            {"role": "user", "content": [empty_text, {"type": "text", "text": "after"}]
+                             if protocol == "chat/completions" else [empty_text]},
+                        ]
+                        self.fx.post_ok(protocol, body, {profile})
+                        sent = fixtures.request_json(self.fx.requests[-1])
+                        sent_messages = sent["messages"]
+                        for message in sent_messages:
+                            self.assertFalse(
+                                message["role"] in ("system", "assistant")
+                                and not message.get("tool_calls")
+                                and message.get("content") in (None, ""),
+                                sent_messages,
+                            )
+                            if isinstance(message.get("content"), list):
+                                for part in message["content"]:
+                                    self.assertFalse(part.get("type") == "text" and part.get("text") == "", part)
+                        self.assertGreaterEqual(len(images(sent)), 1)
+        for model_id, expected_kept in (("kimi-k3.2-flash", False), ("shared-model", True)):
+            with self.subTest(scoped_model=model_id):
+                self.fx.requests.clear()
+                body = {
+                    "model": model_id,
+                    "stream": False,
+                    "messages": [
+                        {"role": "user", "content": "q1"},
+                        {"role": "assistant", "content": "", "reasoning_content": "r"},
+                        {"role": "user", "content": "q2"},
+                    ],
+                }
+                self.fx.post_ok("chat/completions", body, {"intl-work"})
+                sent = fixtures.request_json(self.fx.requests[-1])
+                assistants = [m for m in sent["messages"] if m["role"] == "assistant"]
+                self.assertEqual(len(assistants), 1 if expected_kept else 0)
+
     def test_unmergeable_runs_release_capacity_without_calling_upstream(self):
         self.fx.configure(profiles=("intl-work",))
         body = image_payload(self.fx, "chat/completions")
@@ -121,11 +366,20 @@ class EndpointTests(fixtures.GatewayFixture, unittest.TestCase):
         body["messages"].append(user("question"))
         prepared = gateway._prepare_chat_body(deepcopy(body))
         limit = gateway._guard_request_size(prepared)
-        self.assertGreater(gateway._guard_request_size(merge_intl_user_images(prepared, "intl-work")[0]), limit)
-        with patch.dict(gateway.CONFIG, max_request_bytes=limit):
+        merged = merge_intl_user_images(prepared, "intl-work")[0]
+        self.assertLess(gateway._guard_request_size(merged), limit)
+        with patch.dict(gateway.CONFIG, max_request_bytes=limit - 1):
             response = self.fx.client.post("/v1/chat/completions", json=body)
         self.assertEqual(response.status_code, 413, response.text)
         self.assertEqual(self.fx.requests, [])
+        self.assertEqual(self.fx.pool._capacity._counts, {})
+
+        self.fx.requests.clear()
+        with patch.object(gateway, "_guard_request_size", wraps=gateway._guard_request_size) as guard:
+            self.fx.post_ok("chat/completions", body, {"intl-work"})
+        self.assertEqual(guard.call_count, 2)
+        self.assertEqual(guard.call_args_list[-1].args[0]["messages"],
+                         fixtures.request_json(self.fx.requests[-1])["messages"])
         self.assertEqual(self.fx.pool._capacity._counts, {})
 
     def test_international_to_domestic_failover_uses_the_unmerged_canonical_body(self):
